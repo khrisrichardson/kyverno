@@ -375,6 +375,34 @@ func TestGenerateResources_CrossNamespaceStripsOwnerReferences(t *testing.T) {
 	assert.True(t, creationTimestamp.IsZero(), "server-populated creationTimestamp must not be copied")
 	assert.Equal(t, "5b7dc768-9a06-4b25-b3e1-02b0e7b8d02a", generated.GetLabels()[common.GenerateSourceUIDLabel],
 		"metadata cleanup must not run before addGenerateLabels reads the source UID/resourceVersion")
+	assert.Equal(t, "kyverno", generated.GetLabels()[common.GenerateSourceNSLabel],
+		"the source namespace is recorded so the source can be watched in its own namespace")
+}
+
+// A clone records the namespace of its source, so the background controller can watch the
+// source there. A cluster-scoped source has no namespace, so no label is written for it.
+func TestAddGenerateLabels_SourceNamespace(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name      string
+		namespace string
+	}{
+		{name: "namespaced source", namespace: "issuer"},
+		{name: "cluster-scoped source"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			source := &unstructured.Unstructured{}
+			source.SetUID("source-uid")
+			source.SetResourceVersion("1")
+			source.SetNamespace(tt.namespace)
+			(&contextProvider{}).addGenerateLabels(source)
+			namespace, recorded := source.GetLabels()[common.GenerateSourceNSLabel]
+			assert.Equal(t, tt.namespace != "", recorded)
+			assert.Equal(t, tt.namespace, namespace)
+			assert.Equal(t, "source-uid", source.GetLabels()[common.GenerateSourceUIDLabel])
+		})
+	}
 }
 
 // Companion case: generating into the same namespace as the source must keep

@@ -54,7 +54,14 @@ legacy-only helpers in `pkg/background/common` (`ManageLabels`, `MutateLabelsSet
 paths go through the CEL engines built on `pkg/cel`, use `libs.Context` for CEL global
 context, and **gpol additionally owns a process-wide, in-memory `WatchManager`** (mutex-protected maps of dynamic
 watchers, policy refs, ref counts) for downstream drift-detection — this state is not persisted; on restart,
-watches rebuild from the policy's already-generated resources. gpol's watcher-sync/stale-downstream-cleanup runs
+watches rebuild from the policy's already-generated resources. By default each generated kind is watched across
+all namespaces and a changed clone source lists its downstreams across all namespaces. With the background
+controller flag `--namespacedGenerateWatches` (off by default), a namespaced kind is watched only in the
+namespaces of its cached downstreams and of the clone sources recorded on them (the
+`generate.kyverno.io/source-namespace` label), and a changed source reads its cached downstreams by name.
+Cluster-scoped kinds (from the RESTMapper) keep the all-namespaces watch. The per-namespace watches are
+reference-counted, so every write to a watcher's `metadataCache` goes through `watcher.put` and every removal
+through `watcher.forget`; a direct map write or `delete` leaks a namespace watch. gpol's watcher-sync/stale-downstream-cleanup runs
 in a fire-and-forget goroutine **after** the UR is already marked complete, so a sync failure there is only
 logged, never reflected in UR status.
 

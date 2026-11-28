@@ -497,9 +497,13 @@ func (cp *contextProvider) addGenerateLabels(obj *unstructured.Unstructured) {
 	labels[common.GenerateTriggerGroupLabel] = cp.genCtx.triggerGroup
 	labels[common.GenerateTriggerVersionLabel] = cp.genCtx.triggerAPIVersion
 
-	// Only set source UID label if the object has a resource version
+	// Only set source labels if the object has a resource version. The source namespace lets
+	// the background controller watch a namespaced source in its own namespace.
 	if obj.GetResourceVersion() != "" {
 		labels[common.GenerateSourceUIDLabel] = string(obj.GetUID())
+		if obj.GetNamespace() != "" {
+			labels[common.GenerateSourceNSLabel] = obj.GetNamespace()
+		}
 	}
 
 	obj.SetLabels(labels)

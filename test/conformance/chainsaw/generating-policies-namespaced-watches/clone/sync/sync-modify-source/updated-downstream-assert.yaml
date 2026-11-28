@@ -1,0 +1,9 @@
+apiVersion: v1
+data:
+  foo: modifiedDATA
+kind: Secret
+metadata:
+  name: clone-source
+  namespace: sync-namespaced-permissions-target
+  uid: ($downstream_uid)
+type: Opaque

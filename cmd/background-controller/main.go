@@ -73,8 +73,9 @@ func createrLeaderControllers(
 	mpolEngine mpolengine.Engine,
 	mapper meta.RESTMapper,
 	reportsConfig reportutils.ReportingConfiguration,
+	namespacedGenerateWatches bool,
 ) ([]internal.Controller, error) {
-	watchManager := gpol.NewWatchManager(logging.WithName("WatchManager"), dynamicClient)
+	watchManager := gpol.NewWatchManager(logging.WithName("WatchManager"), dynamicClient, gpol.WithNamespacedWatches(namespacedGenerateWatches))
 	policyCtrl, err := policy.NewPolicyController(
 		kyvernoClient,
 		dynamicClient,
@@ -125,6 +126,7 @@ func main() {
 		maxBackgroundReports            int
 		maxGlobalContextEntries         int
 		controllerRuntimeMetricsAddress string
+		namespacedGenerateWatches       bool
 	)
 	flagset := flag.NewFlagSet("updaterequest-controller", flag.ExitOnError)
 	flagset.IntVar(&genWorkers, "genWorkers", 10, "Workers for the background controller.")
@@ -135,6 +137,7 @@ func main() {
 	flagset.IntVar(&maxBackgroundReports, "maxBackgroundReports", 10000, "Maximum number of ephemeralreports created for the background policies.")
 	flagset.IntVar(&maxGlobalContextEntries, "maxGlobalContextEntries", 0, "Maximum number of entries in the global context store. When the limit is reached, new entries are rejected and retried. A value of 0 means unbounded.")
 	flagset.StringVar(&controllerRuntimeMetricsAddress, "controllerRuntimeMetricsAddress", "", `Bind address for controller-runtime metrics server. It will be defaulted to ":8080" if unspecified. Set this to "0" to disable the metrics server.`)
+	flagset.BoolVar(&namespacedGenerateWatches, "namespacedGenerateWatches", false, "Set the flag to 'true' to watch the namespaced resources generating policies keep in sync only in the namespaces of their downstreams and clone sources, instead of across all namespaces, so namespaced Roles in those namespaces are enough. Cluster-scoped kinds are still watched across all namespaces.")
 	flagset.Func(toggle.AllowHTTPInNamespacedPoliciesFlagName, toggle.AllowHTTPInNamespacedPoliciesDescription, toggle.AllowHTTPInNamespacedPolicies.Parse)
 	flagset.Func(toggle.HTTPBlocklistFlagName, toggle.HTTPBlocklistDescription, toggle.HTTPBlocklist.Parse)
 	flagset.Func(toggle.HTTPAllowlistFlagName, toggle.HTTPAllowlistDescription, toggle.HTTPAllowlist.Parse)
@@ -380,6 +383,7 @@ func main() {
 					mpolEngine,
 					restMapper,
 					setup.ReportingConfiguration,
+					namespacedGenerateWatches,
 				)
 				if err != nil {
 					logger.Error(err, "failed to create leader controllers")

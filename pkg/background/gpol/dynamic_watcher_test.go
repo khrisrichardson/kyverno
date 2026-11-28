@@ -1881,6 +1881,53 @@ func TestWatcherCleanup_RestartPreservesMetadataCache(t *testing.T) {
 	assert.True(t, hasSecond)
 }
 
+// With namespaced watches, a cluster-scoped kind keeps the watch across all namespaces: when it
+// ends, the watcher is marked stopped, and the next registration restarts it with the cache kept.
+func TestWatcherCleanup_NamespacedWatchesKeepTheClusterScopedRestart(t *testing.T) {
+	testGVR := schema.GroupVersionResource{Group: "g", Version: "v1", Resource: "res"}
+	wm := &WatchManager{
+		log:    logging.WithName("test"),
+		client: dclient.NewEmptyFakeClient(),
+		restMapper: &mockRESTMapper{
+			fn: func(gk schema.GroupKind, version string) (*meta.RESTMapping, error) {
+				return &meta.RESTMapping{Resource: testGVR, Scope: meta.RESTScopeRoot}, nil
+			},
+		},
+		dynamicWatchers:   make(map[schema.GroupVersionResource]*watcher),
+		policyRefs:        make(map[string][]schema.GroupVersionResource),
+		refCount:          make(map[schema.GroupVersionResource]int),
+		namespacedWatches: true,
+	}
+
+	first := makeUnstructured("1", "g", "v1", "Kind", "n1", "", "uid1", nil)
+	require.NoError(t, wm.SyncWatchers("test-policy", nil, []*unstructured.Unstructured{first}, false))
+
+	wm.lock.Lock()
+	w := wm.dynamicWatchers[testGVR]
+	wm.lock.Unlock()
+	require.NotNil(t, w)
+	require.Nil(t, w.scoped)
+	w.watcher.Stop()
+
+	require.Eventually(t, func() bool {
+		wm.lock.Lock()
+		defer wm.lock.Unlock()
+		existing, ok := wm.dynamicWatchers[testGVR]
+		return ok && existing.watcher == nil
+	}, 2*time.Second, 10*time.Millisecond)
+
+	second := makeUnstructured("2", "g", "v1", "Kind", "n2", "", "uid2", nil)
+	require.NoError(t, wm.SyncWatchers("test-policy", nil, []*unstructured.Unstructured{second}, false))
+
+	wm.lock.Lock()
+	defer wm.lock.Unlock()
+	restarted := wm.dynamicWatchers[testGVR]
+	require.NotNil(t, restarted)
+	require.NotNil(t, restarted.watcher)
+	assert.Contains(t, restarted.metadataCache, types.UID("uid1"))
+	assert.Contains(t, restarted.metadataCache, types.UID("uid2"))
+}
+
 // Labels copied from a genuine downstream do not register a different UID in
 // the CEL controller's cache. Only controller-generated objects can be reverted.
 func TestHandleDownstreamEvent_RequiresRegisteredUID(t *testing.T) {

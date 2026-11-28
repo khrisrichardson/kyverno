@@ -1,0 +1,35 @@
+# Background controller settings for the `generating-policies-namespaced-watches` conformance suite.
+#
+# Layer this onto `standard` (USE_CONFIG=standard,namespaced-generate-watches). It turns on
+# --namespacedGenerateWatches and gives the background controller no cluster-wide access to
+# Secrets, so the suite shows that keeping a clone in sync needs only the namespaced Roles its
+# tests create. Helm replaces lists, so the list below replaces the one in `standard`: it is that
+# list without `secrets`. Keep the two in step.
+backgroundController:
+  extraArgs:
+    namespacedGenerateWatches: true
+  rbac:
+    clusterRole:
+      extraResources:
+        - apiGroups:
+            - '*'
+          resources:
+            - configmaps
+            - networkpolicies
+            - resourcequotas
+            - roles
+            - rolebindings
+            - clusterroles
+            - clusterrolebindings
+            - limitranges
+            - namespaces
+            - nodes
+            - nodes/status
+            - pods
+          verbs:
+            - create
+            - update
+            - patch
+            - delete
+            - get
+            - list

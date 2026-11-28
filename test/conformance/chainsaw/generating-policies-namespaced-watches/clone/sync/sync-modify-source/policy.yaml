@@ -1,0 +1,22 @@
+apiVersion: policies.kyverno.io/v1beta1
+kind: GeneratingPolicy
+metadata:
+  name: generate-secret-namespaced-permissions
+spec:
+  evaluation:
+    synchronize:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+    - apiGroups:   [""]
+      apiVersions: ["v1"]
+      operations:  ["CREATE", "UPDATE"]
+      resources:   ["configmaps"]
+  matchConditions:
+    - name: trigger
+      expression: "object.metadata.namespace == 'sync-namespaced-permissions-target' && object.metadata.name == 'trigger'"
+  variables:
+    - name: source
+      expression: resource.get("v1", "secrets", "sync-namespaced-permissions-source", "clone-source")
+  generate:
+    - expression: generator.apply(object.metadata.namespace, [variables.source])

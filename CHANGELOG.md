@@ -1,5 +1,6 @@
 ## Unreleased
 
+- feat(gpol): add the background controller flag `--namespacedGenerateWatches` (off by default) to watch the namespaced resources generating policies keep in sync only in the namespaces of their downstreams and clone sources, so namespaced Roles in those namespaces are enough; cloned downstreams now carry the `generate.kyverno.io/source-namespace` label
 - fix(policy): scope background lists of namespaced triggers for generating and mutating policies to the policy namespace, while retaining matches for the policy's own Namespace (#18841)
 <!-- coderabbit-ai-generated:v1 -->
 
@@ -11,6 +12,7 @@
 
 ### Note
 
+- Added the background controller flag `--namespacedGenerateWatches` (default `false`). When it is `true`, the background controller needs `get`, `list` and `watch` on a synchronized namespaced kind only in the namespaces of its downstreams and clone sources, plus the write verbs in the downstream namespaces. Downstreams cloned before this release have no `generate.kyverno.io/source-namespace` label: with the flag on, they are watched in their own namespace, and a change to their source reaches them once they are generated again.
 - Changed `--exceptionNamespace` so that leaving it unset now accepts no `PolicyException` resources, instead of behaving like `*`. Set it to a concrete namespace to keep exceptions working; `*` also works, but under `*` a namespaced policy only accepts exceptions filed in its own namespace, not from an arbitrary shared namespace.
 
 ## v1.13.0

@@ -1,0 +1,67 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: sync-modify-source
+spec:
+  # The suite runs the background controller with --namespacedGenerateWatches and
+  # without cluster-wide access to Secrets (scripts/config/namespaced-generate-watches).
+  # This test grants Secret access only in the source and target namespaces, so
+  # keeping the clone in sync must not need a cluster-wide get, list or watch.
+  concurrent: false
+  steps:
+  - name: create the namespaces and the namespaced permissions
+    try:
+    - apply:
+        file: namespaces.yaml
+    - apply:
+        file: permissions.yaml
+  - name: create policy
+    use:
+      template: ../../../../_step-templates/create-policy.yaml
+      with:
+        bindings:
+        - name: file
+          value: policy.yaml
+  - name: wait-generating-policy-ready
+    use:
+      template: ../../../../_step-templates/generating-policy-ready.yaml
+      with:
+        bindings:
+        - name: name
+          value: generate-secret-namespaced-permissions
+  - name: sleep
+    try:
+    - sleep:
+        duration: 5s
+  - name: create the source
+    try:
+    - apply:
+        file: source.yaml
+  - name: create the trigger
+    try:
+    - apply:
+        file: trigger.yaml
+  - name: check that the downstream is generated
+    try:
+    - assert:
+        file: downstream-assert.yaml
+  - name: modify the source and check that the downstream is updated in place
+    try:
+    - command:
+        entrypoint: kubectl
+        args:
+        - get
+        - secret
+        - clone-source
+        - --namespace=sync-namespaced-permissions-target
+        - --output=json
+        outputs:
+        - name: downstream_uid
+          value: (json_parse($stdout).metadata.uid)
+    - apply:
+        file: source-modified.yaml
+    - sleep:
+        duration: 5s
+    - assert:
+        file: updated-downstream-assert.yaml

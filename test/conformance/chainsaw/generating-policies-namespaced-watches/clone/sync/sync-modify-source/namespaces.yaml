@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sync-namespaced-permissions-source
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sync-namespaced-permissions-target

@@ -57,6 +57,9 @@ type WatchManager struct {
 	// pendingGenerates tracks, per policy/trigger, generate writes that are being
 	// applied but are not yet reflected in the metadata cache. See BeginGenerate.
 	pendingGenerates map[string]*pendingGenerate
+	// namespacedWatches makes the watchers of namespaced kinds watch only the namespaces their
+	// cached objects need, instead of all namespaces. See WithNamespacedWatches.
+	namespacedWatches bool
 
 	log  logr.Logger
 	lock sync.Mutex
@@ -65,15 +68,121 @@ type WatchManager struct {
 type watcher struct {
 	watcher       watch.Interface
 	metadataCache map[types.UID]Resource
+	// scoped is set for a namespaced kind when namespaced watches are enabled. The watcher
+	// then has one watch per namespace in scoped, and watcher stays nil.
+	scoped *scopedWatches
 }
 
-func NewWatchManager(log logr.Logger, client dclient.Interface) *WatchManager {
+// scopedWatches holds the per-namespace watches of a namespaced kind.
+type scopedWatches struct {
+	// watches holds the running watch of each namespace.
+	watches map[string]watch.Interface
+	// refs counts, per namespace, the cached objects that need it watched: the namespace of
+	// each object, and of the clone source it is synchronized from when that is recorded.
+	refs map[string]int
+	// bySource indexes the cached downstreams by the UID of the source they are cloned from.
+	bySource map[string]map[types.UID]struct{}
+}
+
+// namespaces returns the namespaces res needs watched. A downstream generated before the source
+// namespace was recorded has no source namespace label, so only its own namespace is watched,
+// and a change to its source reaches it only once it is generated again.
+func (res Resource) namespaces() []string {
+	var namespaces []string
+	if res.Namespace != "" {
+		namespaces = append(namespaces, res.Namespace)
+	}
+	if _, cloned := res.Labels[common.GenerateSourceUIDLabel]; cloned {
+		if source := res.Labels[common.GenerateSourceNSLabel]; source != "" && source != res.Namespace {
+			namespaces = append(namespaces, source)
+		}
+	}
+	return namespaces
+}
+
+// put caches res under uid. With scoped watches it also counts the namespaces res needs and
+// indexes res by its source. The new counts are taken before the replaced entry's are dropped,
+// so replacing an entry never stops a watch it still needs.
+func (w *watcher) put(uid types.UID, res Resource) {
+	if w.scoped != nil {
+		for _, namespace := range res.namespaces() {
+			w.scoped.refs[namespace]++
+		}
+		if old, found := w.metadataCache[uid]; found {
+			w.scoped.unref(uid, old)
+		}
+		if source, cloned := res.Labels[common.GenerateSourceUIDLabel]; cloned {
+			if w.scoped.bySource[source] == nil {
+				w.scoped.bySource[source] = map[types.UID]struct{}{}
+			}
+			w.scoped.bySource[source][uid] = struct{}{}
+		}
+	}
+	w.metadataCache[uid] = res
+}
+
+// forget drops uid from the cache. With scoped watches it also stops the watch of each namespace
+// no cached object needs any more. Every removal from the cache goes through here.
+func (w *watcher) forget(uid types.UID) {
+	if old, found := w.metadataCache[uid]; found && w.scoped != nil {
+		w.scoped.unref(uid, old)
+	}
+	delete(w.metadataCache, uid)
+}
+
+func (s *scopedWatches) unref(uid types.UID, res Resource) {
+	for _, namespace := range res.namespaces() {
+		s.refs[namespace]--
+		if s.refs[namespace] > 0 {
+			continue
+		}
+		delete(s.refs, namespace)
+		if running := s.watches[namespace]; running != nil {
+			running.Stop()
+			delete(s.watches, namespace)
+		}
+	}
+	if source, cloned := res.Labels[common.GenerateSourceUIDLabel]; cloned {
+		delete(s.bySource[source], uid)
+		if len(s.bySource[source]) == 0 {
+			delete(s.bySource, source)
+		}
+	}
+}
+
+// stop stops every watch of w.
+func (w *watcher) stop() {
+	if w.watcher != nil {
+		w.watcher.Stop()
+	}
+	if w.scoped != nil {
+		for _, running := range w.scoped.watches {
+			running.Stop()
+		}
+	}
+}
+
+// Option configures a WatchManager.
+type Option func(*WatchManager)
+
+// WithNamespacedWatches makes the WatchManager watch a namespaced kind only in the namespaces
+// that hold one of its cached downstreams, or the clone source such a downstream is synchronized
+// from, and read the downstreams of a changed source by name. The background controller then
+// needs access to those namespaces only. Cluster-scoped kinds are still watched across all
+// namespaces. It is off by default.
+func WithNamespacedWatches(enabled bool) Option {
+	return func(wm *WatchManager) {
+		wm.namespacedWatches = enabled
+	}
+}
+
+func NewWatchManager(log logr.Logger, client dclient.Interface, options ...Option) *WatchManager {
 	restMapper, err := restmapperutils.GetRESTMapper(client)
 	if err != nil || restMapper == nil {
 		log.Error(err, "failed to get RESTMapper, falling back to default mapper")
 		restMapper = meta.NewDefaultRESTMapper(nil)
 	}
-	return &WatchManager{
+	wm := &WatchManager{
 		log:                  log,
 		client:               client,
 		restMapper:           restMapper,
@@ -83,6 +192,10 @@ func NewWatchManager(log logr.Logger, client dclient.Interface) *WatchManager {
 		pendingGenerates:     map[string]*pendingGenerate{},
 		unmappedAcknowledged: map[string]map[types.UID]Resource{},
 	}
+	for _, option := range options {
+		option(wm)
+	}
+	return wm
 }
 
 // pendingGenerate is an open generate window for one policy/trigger pair.
@@ -218,6 +331,8 @@ func (wm *WatchManager) registerWatchers(policyName string, trigger *kyverno.Res
 			newGVRs[gvr] = true
 		}
 	}
+	// scoped watchers start their watches once all their objects are cached
+	scoped := map[schema.GroupVersionResource]*watcher{}
 	// start a new watcher for each generated resource
 	for _, resource := range generatedResources {
 		gvk := resource.GroupVersionKind()
@@ -230,19 +345,25 @@ func (wm *WatchManager) registerWatchers(policyName string, trigger *kyverno.Res
 		logger.V(2).Info("processing generated resource", "gvr", gvr, "name", resource.GetName())
 		newGVRs[gvr] = true
 
+		entry := Resource{
+			Name:            resource.GetName(),
+			Namespace:       resource.GetNamespace(),
+			Labels:          resource.GetLabels(),
+			Hash:            reportutils.CalculateResourceHash(*resource),
+			Data:            resource,
+			ServerSideApply: useServerSideApply,
+			PolicyKey:       policyName,
+		}
+
 		// if an entry for this GVR exists, update cache and ensure the watcher is running
 		if existing := wm.dynamicWatchers[gvr]; existing != nil {
-			existing.metadataCache[resource.GetUID()] = Resource{
-				Name:            resource.GetName(),
-				Namespace:       resource.GetNamespace(),
-				Labels:          resource.GetLabels(),
-				Hash:            reportutils.CalculateResourceHash(*resource),
-				Data:            resource,
-				ServerSideApply: useServerSideApply,
-				PolicyKey:       policyName,
-			}
+			existing.put(resource.GetUID(), entry)
 			rememberGVR(gvr)
 			delete(wm.unmappedAcknowledged[policyName], resource.GetUID())
+			if existing.scoped != nil {
+				scoped[gvr] = existing
+				continue
+			}
 			if existing.watcher != nil {
 				logger.V(2).Info("watcher already exists for GVR", "gvr", gvr)
 				continue
@@ -258,17 +379,20 @@ func (wm *WatchManager) registerWatchers(policyName string, trigger *kyverno.Res
 
 		// Cache an acknowledged write *before* starting the watch. A watch
 		// setup error must not make it invisible to same-process cleanup.
-		metadataCache := map[types.UID]Resource{
-			resource.GetUID(): {
-				Name:            resource.GetName(),
-				Namespace:       resource.GetNamespace(),
-				Labels:          resource.GetLabels(),
-				Hash:            reportutils.CalculateResourceHash(*resource),
-				Data:            resource,
-				ServerSideApply: useServerSideApply,
-				PolicyKey:       policyName,
-			},
+		if wm.namespacedWatches && mapping.Scope != nil && mapping.Scope.Name() == meta.RESTScopeNameNamespace {
+			w := &watcher{metadataCache: map[types.UID]Resource{}, scoped: &scopedWatches{
+				watches:  map[string]watch.Interface{},
+				refs:     map[string]int{},
+				bySource: map[string]map[types.UID]struct{}{},
+			}}
+			w.put(resource.GetUID(), entry)
+			wm.dynamicWatchers[gvr] = w
+			rememberGVR(gvr)
+			delete(wm.unmappedAcknowledged[policyName], resource.GetUID())
+			scoped[gvr] = w
+			continue
 		}
+		metadataCache := map[types.UID]Resource{resource.GetUID(): entry}
 		wm.dynamicWatchers[gvr] = &watcher{metadataCache: metadataCache}
 		rememberGVR(gvr)
 		delete(wm.unmappedAcknowledged[policyName], resource.GetUID())
@@ -277,6 +401,11 @@ func (wm *WatchManager) registerWatchers(policyName string, trigger *kyverno.Res
 			return err
 		}
 		wm.dynamicWatchers[gvr] = w
+	}
+	for gvr, w := range scoped {
+		if err := wm.startScopedWatches(gvr, w); err != nil {
+			return err
+		}
 	}
 
 	// New GVRs were already counted when their cache entries were registered.
@@ -300,7 +429,7 @@ func (wm *WatchManager) registerWatchers(policyName string, trigger *kyverno.Res
 					if _, desired := desiredUIDs[uid]; desired {
 						// Same object, now served via another API version.
 						// Drop only the obsolete cache entry, not the object.
-						delete(oldWatcher.metadataCache, uid)
+						oldWatcher.forget(uid)
 						continue
 					}
 					uidsToDelete = append(uidsToDelete, uid)
@@ -330,9 +459,7 @@ func (wm *WatchManager) registerWatchers(policyName string, trigger *kyverno.Res
 			// stop the watcher if no other policy is using it
 			if wm.refCount[oldGVR] <= 0 {
 				if oldWatcher, exists := wm.dynamicWatchers[oldGVR]; exists {
-					if oldWatcher.watcher != nil {
-						oldWatcher.watcher.Stop()
-					}
+					oldWatcher.stop()
 					delete(wm.dynamicWatchers, oldGVR)
 				}
 				delete(wm.refCount, oldGVR)
@@ -438,7 +565,7 @@ func (wm *WatchManager) InvalidateDownstreams(policyName string, trigger *kyvern
 		// Setting the hash to an empty string indicates that the resource is no longer valid and should not be restored from the cache.
 		// We keep it in the cache so that we can delete it later if it is no longer part of the policy's downstream resources.
 		res.Hash = ""
-		watcher.metadataCache[uid] = res
+		watcher.put(uid, res)
 	})
 }
 
@@ -452,7 +579,7 @@ func (wm *WatchManager) SuppressDownstreamRecreation(policyKey string, uid types
 		if w := wm.dynamicWatchers[gvr]; w != nil {
 			if res, found := w.metadataCache[uid]; found && matchesResourcePolicy(res, policyKey) {
 				res.Hash = ""
-				w.metadataCache[uid] = res
+				w.put(uid, res)
 			}
 		}
 	}
@@ -478,7 +605,7 @@ func (wm *WatchManager) ForgetDownstreamUID(policyKey string, uid types.UID) {
 			continue
 		}
 		if res, found := w.metadataCache[uid]; found && matchesResourcePolicy(res, policyKey) {
-			delete(w.metadataCache, uid)
+			w.forget(uid)
 		}
 		// Other triggers and siblings of this policy can still require
 		// this GVR. Keep the watch until its final policy reference ends.
@@ -497,9 +624,7 @@ func (wm *WatchManager) ForgetDownstreamUID(policyKey string, uid types.UID) {
 			wm.refCount[gvr]--
 		}
 		if wm.refCount[gvr] == 0 {
-			if w.watcher != nil {
-				w.watcher.Stop()
-			}
+			w.stop()
 			delete(wm.dynamicWatchers, gvr)
 			delete(wm.refCount, gvr)
 		}
@@ -638,17 +763,23 @@ func (wm *WatchManager) deleteCachedDownstream(logger logr.Logger, watcher *watc
 	} else {
 		logger.V(4).Info("downstream resource deleted", "name", res.Name, "namespace", res.Namespace)
 	}
-	delete(watcher.metadataCache, uid)
+	watcher.forget(uid)
 }
 
 // namespaceMissing reports whether namespace has been deleted. A cluster scoped
 // downstream has no namespace, so a failed recreate keeps its cache entry.
-func (wm *WatchManager) namespaceMissing(namespace string) bool {
+// When terminating is set, a namespace that is being deleted counts as missing
+// too: it takes no new objects either, and with scoped watches a cache entry
+// left in it would keep its watch running.
+func (wm *WatchManager) namespaceMissing(namespace string, terminating bool) bool {
 	if namespace == "" {
 		return false
 	}
-	_, err := wm.client.GetResource(context.TODO(), "v1", "Namespace", "", namespace)
-	return apierrors.IsNotFound(err)
+	ns, err := wm.client.GetResource(context.TODO(), "v1", "Namespace", "", namespace)
+	if apierrors.IsNotFound(err) {
+		return true
+	}
+	return terminating && err == nil && ns != nil && ns.GetDeletionTimestamp() != nil
 }
 
 // RemoveWatchersForPolicy removes all downstream resources and watchers for a given policy name.
@@ -707,7 +838,7 @@ func (wm *WatchManager) RemoveWatchersForPolicy(policyName string, deleteDownstr
 						}
 					}
 					// remove the resource from the metadata cache
-					delete(watcher.metadataCache, uid)
+					watcher.forget(uid)
 				}
 			}
 
@@ -718,9 +849,7 @@ func (wm *WatchManager) RemoveWatchersForPolicy(policyName string, deleteDownstr
 			if wm.refCount[gvr] <= 0 {
 				if watcherExists {
 					logger.V(3).Info("stopping watcher as it has no more references")
-					if watcher.watcher != nil {
-						watcher.watcher.Stop()
-					}
+					watcher.stop()
 					delete(wm.dynamicWatchers, gvr)
 				}
 				delete(wm.refCount, gvr)
@@ -738,9 +867,7 @@ func (wm *WatchManager) StopWatchers() {
 	wm.lock.Lock()
 	defer wm.lock.Unlock()
 	for _, watcher := range wm.dynamicWatchers {
-		if watcher.watcher != nil {
-			watcher.watcher.Stop()
-		}
+		watcher.stop()
 	}
 	wm.dynamicWatchers = map[schema.GroupVersionResource]*watcher{}
 	wm.policyRefs = map[string][]schema.GroupVersionResource{}
@@ -791,20 +918,82 @@ func (wm *WatchManager) startWatcherWithCache(resource *unstructured.Unstructure
 					thisWatcher.watcher = nil
 				}
 			}()
-			for event := range watchInterface.ResultChan() {
-				switch event.Type {
-				case watch.Added:
-					wm.handleAdd(event.Object.(*unstructured.Unstructured), gvr)
-				case watch.Modified:
-					wm.handleUpdate(event.Object.(*unstructured.Unstructured), gvr)
-				case watch.Deleted:
-					wm.handleDelete(event.Object.(*unstructured.Unstructured), gvr)
-				case watch.Error:
-					logger.Error(errors.New("watch error event received"), "watch error event received", "event", event.Object)
-				}
-			}
+			wm.handleEvents(logger, gvr, watchInterface)
 		}(gvr, w)
 		return w, nil
+	}
+}
+
+// startScopedWatches starts a watch in each namespace the cached objects of w need that has no
+// running watch. A watch that ended, for example after a 410, is started again here, on the next
+// registration for gvr. forget stops the watches no cached object needs.
+func (wm *WatchManager) startScopedWatches(gvr schema.GroupVersionResource, w *watcher) error {
+	var errs []error
+	for namespace := range w.scoped.refs {
+		if w.scoped.watches[namespace] != nil {
+			continue
+		}
+		if err := wm.startScopedWatch(gvr, namespace, w); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// startScopedWatch watches gvr in namespace from a fresh resourceVersion, read with a list of at
+// most one object: the resourceVersion of an object registered earlier can be compacted already.
+// When the watch ends, it is removed from w.
+func (wm *WatchManager) startScopedWatch(gvr schema.GroupVersionResource, namespace string, w *watcher) error {
+	logger := wm.log.WithValues("gvr", gvr, "namespace", namespace)
+	resources := wm.client.GetDynamicInterface().Resource(gvr).Namespace(namespace)
+	list, err := resources.List(context.TODO(), metav1.ListOptions{Limit: 1})
+	if err != nil {
+		logger.Error(err, "failed to get a resourceVersion to watch from")
+		return err
+	}
+	logger = logger.WithValues("resourceVersion", list.GetResourceVersion())
+	logger.V(2).Info("start watcher ...")
+	watchFunc := func(options metav1.ListOptions) (watch.Interface, error) {
+		logger.V(3).Info("creating watcher...")
+		watch, err := resources.Watch(context.Background(), options)
+		if err != nil {
+			logger.Error(err, "failed to watch")
+		}
+		return watch, err
+	}
+	watchInterface, err := watchTools.NewRetryWatcherWithContext(context.TODO(), list.GetResourceVersion(), &cache.ListWatch{WatchFunc: watchFunc})
+	if err != nil {
+		logger.Error(err, "failed to create watcher")
+		return err
+	}
+	w.scoped.watches[namespace] = watchInterface
+	go func() {
+		defer func() {
+			logger.V(2).Info("watcher stopped")
+			wm.lock.Lock()
+			defer wm.lock.Unlock()
+			if wm.dynamicWatchers[gvr] == w && w.scoped.watches[namespace] == watch.Interface(watchInterface) {
+				delete(w.scoped.watches, namespace)
+			}
+		}()
+		wm.handleEvents(logger, gvr, watchInterface)
+	}()
+	return nil
+}
+
+// handleEvents hands the events of a watch to the handlers until the watch ends.
+func (wm *WatchManager) handleEvents(logger logr.Logger, gvr schema.GroupVersionResource, watchInterface watch.Interface) {
+	for event := range watchInterface.ResultChan() {
+		switch event.Type {
+		case watch.Added:
+			wm.handleAdd(event.Object.(*unstructured.Unstructured), gvr)
+		case watch.Modified:
+			wm.handleUpdate(event.Object.(*unstructured.Unstructured), gvr)
+		case watch.Deleted:
+			wm.handleDelete(event.Object.(*unstructured.Unstructured), gvr)
+		case watch.Error:
+			logger.Error(errors.New("watch error event received"), "watch error event received", "event", event.Object)
+		}
 	}
 }
 
@@ -833,12 +1022,7 @@ func (wm *WatchManager) handleUpdate(obj *unstructured.Unstructured, gvr schema.
 			source.SetCreationTimestamp(metav1.Time{})
 			source.SetManagedFields(nil)
 			source.SetResourceVersion("")
-			// fetch downstreams that have the source UID label.
-			sourceLabel := map[string]string{
-				common.GenerateSourceUIDLabel: string(uid),
-			}
-			selector := &metav1.LabelSelector{MatchLabels: sourceLabel}
-			downstreams, err := wm.client.ListResource(context.TODO(), obj.GetAPIVersion(), obj.GetKind(), "", selector)
+			downstreams, err := wm.sourceDownstreams(watcher, obj)
 			if err != nil {
 				wm.log.Error(err, "failed to list downstream resources")
 			}
@@ -872,7 +1056,7 @@ func (wm *WatchManager) handleUpdate(obj *unstructured.Unstructured, gvr schema.
 						hash = reportutils.CalculateResourceHash(*written)
 					}
 					// update the metadata cache for the downstream resource
-					watcher.metadataCache[downstream.GetUID()] = Resource{
+					watcher.put(downstream.GetUID(), Resource{
 						Name:            downstream.GetName(),
 						Namespace:       downstream.GetNamespace(),
 						Labels:          downstream.GetLabels(),
@@ -880,7 +1064,7 @@ func (wm *WatchManager) handleUpdate(obj *unstructured.Unstructured, gvr schema.
 						Data:            newResource,
 						ServerSideApply: cached.ServerSideApply,
 						PolicyKey:       cached.PolicyKey,
-					}
+					})
 					wm.log.V(4).Info("resource metadata updated", "name", downstream.GetName(), "namespace", downstream.GetNamespace(), "hash", hash)
 				}
 			}
@@ -910,6 +1094,37 @@ func (wm *WatchManager) handleUpdate(obj *unstructured.Unstructured, gvr schema.
 	}
 }
 
+// sourceDownstreams returns the downstreams cloned from source. By default they are listed by
+// their source UID label across all namespaces. With scoped watches, each cached downstream
+// cloned from source is read by name in its own namespace instead, so no list across all
+// namespaces is needed, and an object no cached downstream is cloned from needs no request.
+// Downstreams that are not cached are not synchronized, so they are not needed.
+func (wm *WatchManager) sourceDownstreams(watcher *watcher, source *unstructured.Unstructured) (*unstructured.UnstructuredList, error) {
+	sourceUID := string(source.GetUID())
+	if watcher.scoped == nil {
+		selector := &metav1.LabelSelector{MatchLabels: map[string]string{common.GenerateSourceUIDLabel: sourceUID}}
+		return wm.client.ListResource(context.TODO(), source.GetAPIVersion(), source.GetKind(), "", selector)
+	}
+	downstreams := &unstructured.UnstructuredList{}
+	for uid := range watcher.scoped.bySource[sourceUID] {
+		cached := watcher.metadataCache[uid]
+		downstream, err := wm.client.GetResource(context.TODO(), source.GetAPIVersion(), source.GetKind(), cached.Namespace, cached.Name)
+		if err != nil {
+			if !apierrors.IsNotFound(err) {
+				wm.log.Error(err, "failed to get downstream resource", "name", cached.Name, "namespace", cached.Namespace)
+			}
+			continue
+		}
+		// a replacement with the same name, or a copy that no longer follows source, is skipped
+		// as the list by label would skip it
+		if downstream.GetUID() != uid || downstream.GetLabels()[common.GenerateSourceUIDLabel] != sourceUID {
+			continue
+		}
+		downstreams.Items = append(downstreams.Items, *downstream)
+	}
+	return downstreams, nil
+}
+
 // revertDownstream restores the cached desired state of a downstream. The caller
 // must hold wm.lock.
 func (wm *WatchManager) revertDownstream(watcher *watcher, uid types.UID, obj *unstructured.Unstructured) {
@@ -927,7 +1142,7 @@ func (wm *WatchManager) revertDownstream(watcher *watcher, uid types.UID, obj *u
 			// so their next update is not taken for drift again. The desired content stays as
 			// the policy generated it.
 			cached.Hash = reportutils.CalculateResourceHash(*applied)
-			watcher.metadataCache[uid] = cached
+			watcher.put(uid, cached)
 		}
 	} else {
 		// create a copy of the resource to avoid modifying the cache
@@ -1156,12 +1371,7 @@ func (wm *WatchManager) handleDelete(obj *unstructured.Unstructured, gvr schema.
 		// the source resource is deleted, we need to clean up the downstream resources.
 		if !managedBy {
 			wm.log.V(4).Info("source resource deleted, removing downstreams", "name", obj.GetName(), "namespace", obj.GetNamespace())
-			// fetch downstreams that have the source UID label.
-			sourceLabel := map[string]string{
-				common.GenerateSourceUIDLabel: string(uid),
-			}
-			selector := &metav1.LabelSelector{MatchLabels: sourceLabel}
-			downstreams, err := wm.client.ListResource(context.TODO(), obj.GetAPIVersion(), obj.GetKind(), "", selector)
+			downstreams, err := wm.sourceDownstreams(watcher, obj)
 			if err != nil {
 				wm.log.Error(err, "failed to list downstream resources")
 			} else {
@@ -1179,7 +1389,7 @@ func (wm *WatchManager) handleDelete(obj *unstructured.Unstructured, gvr schema.
 				wm.log.V(4).Info("downstream resource deleted", "name", obj.GetName(), "namespace", obj.GetNamespace())
 				// we need to revert it back unless it has been invalidated by the policy update.
 				if resource.Hash == "" {
-					delete(watcher.metadataCache, uid)
+					watcher.forget(uid)
 					return
 				}
 				var created *unstructured.Unstructured
@@ -1201,8 +1411,8 @@ func (wm *WatchManager) handleDelete(obj *unstructured.Unstructured, gvr schema.
 				if err != nil {
 					wm.log.Error(err, "failed to revert downstream resource", "name", obj.GetName(), "namespace", obj.GetNamespace())
 					// The namespace is gone, so another recreate cannot succeed.
-					if wm.namespaceMissing(resource.Namespace) {
-						delete(watcher.metadataCache, uid)
+					if wm.namespaceMissing(resource.Namespace, watcher.scoped != nil) {
+						watcher.forget(uid)
 					}
 				} else {
 					wm.log.V(4).Info("downstream resource reverted", "name", obj.GetName(), "namespace", obj.GetNamespace())
@@ -1211,8 +1421,8 @@ func (wm *WatchManager) handleDelete(obj *unstructured.Unstructured, gvr schema.
 					// unknown to the cache and a subsequent deletion is not reverted
 					// (https://github.com/kyverno/kyverno/issues/17265).
 					if created != nil && created.GetUID() != "" && created.GetUID() != uid {
-						watcher.metadataCache[created.GetUID()] = watcher.metadataCache[uid]
-						delete(watcher.metadataCache, uid)
+						watcher.put(created.GetUID(), watcher.metadataCache[uid])
+						watcher.forget(uid)
 					}
 				}
 			}
